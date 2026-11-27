@@ -159,7 +159,6 @@ save_state() {
         echo "CERT_METHOD=\"${CERT_METHOD:-}\""
         echo "LETSENCRYPT_EMAIL=\"${LETSENCRYPT_EMAIL:-}\""
         echo "NODE_CERT_DOMAIN=\"${NODE_CERT_DOMAIN:-}\""
-        echo "WS_COUNT=\"${WS_COUNT:-}\""
     } > "$STATE_FILE"
 }
 
@@ -947,7 +946,7 @@ step_install_prerequisites() {
     docker info >/dev/null 2>&1 || fatal "Docker is not working correctly."
 
     # Firewall baseline
-    # Port 80 stays open permanently: nginx's default.conf serves a plain
+    # Port 80 stays open permanently: nginx.conf serves a plain
     # HTTP -> HTTPS redirect on it for real visitors, not just ACME challenges.
     # 443/udp: QUIC/HTTP3 and UDP-based inbounds (Hysteria2/TUIC) sharing the
     # same port number as the TCP TLS listener above.
@@ -1181,16 +1180,7 @@ step_configure_node() {
         fi
     done
 
-    reading "How many inbounds / WebSocket locations do you want on this node? [Enter = 1]:" WS_COUNT
-    if [ -z "$WS_COUNT" ]; then
-        WS_COUNT=1
-    fi
-    if ! [[ "$WS_COUNT" =~ ^[0-9]+$ ]] || [ "$WS_COUNT" -lt 1 ]; then
-        error "Invalid number, defaulting to 1."
-        WS_COUNT=1
-    fi
-
-    echo -e "${COLOR_YELLOW}Domain: $SELFSTEAL_DOMAIN | Cert domain: $NODE_CERT_DOMAIN | Panel IP: $PANEL_IP | Inbounds: $WS_COUNT${COLOR_RESET}"
+    echo -e "${COLOR_YELLOW}Domain: $SELFSTEAL_DOMAIN | Cert domain: $NODE_CERT_DOMAIN | Panel IP: $PANEL_IP${COLOR_RESET}"
     reading "Confirm and continue? (y/N):" confirm
     [[ "$confirm" == "y" || "$confirm" == "Y" ]] || fatal "Aborted."
 
@@ -1219,8 +1209,7 @@ services:
     <<: [*common, *logging]
     network_mode: host
     volumes:
-      - ./default.conf:/etc/nginx/conf.d/default.conf:ro
-      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
       - /etc/letsencrypt/live/$NODE_CERT_DOMAIN/fullchain.pem:/etc/nginx/ssl/$NODE_CERT_DOMAIN/fullchain.pem:ro
       - /etc/letsencrypt/live/$NODE_CERT_DOMAIN/privkey.pem:/etc/nginx/ssl/$NODE_CERT_DOMAIN/privkey.pem:ro
       - /dev/shm:/dev/shm:rw
@@ -1244,117 +1233,51 @@ services:
       - /var/www/html:/var/www/html:ro
 EOL
 
-    # Main nginx config (replaces the image's built-in /etc/nginx/nginx.conf).
-    # Generic, identical on every node — no per-node or SSL directives here.
+    # Wildcard cert (DNS-01) covers the base domain and all its subdomains;
+    # a single-domain cert (HTTP-01) covers only the self-steal domain.
+    local server_names="$SELFSTEAL_DOMAIN"
+    if [ "$NODE_CERT_DOMAIN" != "$SELFSTEAL_DOMAIN" ]; then
+        server_names="$NODE_CERT_DOMAIN *.$NODE_CERT_DOMAIN"
+    fi
+
+    # Reality (xhttp): xray owns 443 and forwards non-proxy traffic
+    # (target /dev/shm/nginx.sock, xver 1) to nginx over a unix socket with
+    # PROXY protocol. nginx only serves the camouflage site, redirects plain
+    # HTTP and rejects unknown SNI. Mounted as conf.d/default.conf; the
+    # image's stock /etc/nginx/nginx.conf is used as-is.
+    rm -f default.conf
     cat > nginx.conf <<EOL
-user  nginx;
-worker_processes  auto;
-worker_rlimit_nofile 1048576;
-
-error_log  /var/log/nginx/error.log notice;
-pid        /run/nginx.pid;
-
-events {
-    worker_connections  65535;
-    use epoll;
-}
-
-http {
-    include       /etc/nginx/mime.types;
-    default_type  application/octet-stream;
-
-    log_format  main  '\$remote_addr - \$remote_user [\$time_local] "\$request" '
-                      '\$status \$body_bytes_sent "\$http_referer" '
-                      '"\$http_user_agent" "\$http_x_forwarded_for"';
-    access_log  /var/log/nginx/access.log  main;
-
-    sendfile        on;
-    #tcp_nopush     on;
-    keepalive_timeout  65;
-    #gzip  on;
-
-    include /etc/nginx/conf.d/*.conf;
-}
-EOL
-
-    # One location block per requested inbound, each proxying to its own
-    # xray unix socket (created by xray itself inside the remnanode
-    # container, shared via the /dev/shm bind mount both containers use).
-    # Inbound 1 uses the bare /ws path; extras are /ws2, /ws3, ...
-    local ws_locations=""
-    local i location_path
-    for (( i=1; i<=WS_COUNT; i++ )); do
-        location_path="/ws"
-        [ "$i" -gt 1 ] && location_path="/ws$i"
-        ws_locations+="    location $location_path {
-        proxy_pass http://unix:/dev/shm/xray-ws$i.sock;
-        proxy_http_version 1.1;
-
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection \"upgrade\";
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto https;
-
-        proxy_buffer_size 24k;
-        proxy_buffers 4 24k;
-        proxy_busy_buffers_size 48k;
-
-        proxy_read_timeout 86400s;
-        proxy_send_timeout 86400s;
-    }
-
-"
-    done
-
-    # Per-node server config: nginx terminates TLS directly on 443 (no more
-    # unix-socket/proxy_protocol handoff), serves the camouflage site by
-    # default, reverse-proxies the WS location(s) to xray, redirects plain
-    # HTTP to HTTPS, and rejects the TLS handshake for any other SNI.
-    cat > default.conf <<EOL
-server_names_hash_bucket_size 64;
-server_tokens off;
-large_client_header_buffers 4 24k;
-
-map \$http_upgrade \$connection_upgrade {
-    default upgrade;
-    ""      close;
-}
-
 ssl_protocols TLSv1.2 TLSv1.3;
-ssl_ecdh_curve X25519:prime256v1:secp384r1;
-ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384:DHE-RSA-CHACHA20-POLY1305;
-ssl_prefer_server_ciphers on;
+ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1:secp384r1;
+ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+ssl_prefer_server_ciphers off;
 ssl_session_timeout 1d;
-ssl_session_cache shared:MozSSL:50m;
-ssl_session_tickets off;
+ssl_session_cache shared:MozSSL:10m;
 
 server {
-    listen 443 ssl reuseport backlog=65535 fastopen=4096;
-    server_name $SELFSTEAL_DOMAIN;
+    listen unix:/dev/shm/nginx.sock ssl proxy_protocol;
     http2 on;
+    server_name $server_names;
 
-    ssl_certificate "/etc/nginx/ssl/$NODE_CERT_DOMAIN/fullchain.pem";
-    ssl_certificate_key "/etc/nginx/ssl/$NODE_CERT_DOMAIN/privkey.pem";
-    ssl_trusted_certificate "/etc/nginx/ssl/$NODE_CERT_DOMAIN/fullchain.pem";
+    ssl_certificate     /etc/nginx/ssl/$NODE_CERT_DOMAIN/fullchain.pem;
+    ssl_certificate_key /etc/nginx/ssl/$NODE_CERT_DOMAIN/privkey.pem;
+
+    set_real_ip_from unix:;
+    real_ip_header proxy_protocol;
+
+    add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;
 
     root /var/www/html;
     index index.html;
-
-    add_header X-Robots-Tag "noindex, nofollow, noarchive, nosnippet, noimageindex" always;
-
-$ws_locations}
-
-server {
-    listen 80 default_server reuseport backlog=65535 fastopen=4096;
-    server_name _;
-    return 301 https://\$host\$request_uri;
 }
 
 server {
-    listen 443 ssl default_server;
-    server_name _;
+    listen 80 default_server;
+    return 308 https://\$host\$request_uri;
+}
+
+server {
+    listen unix:/dev/shm/nginx.sock ssl proxy_protocol default_server;
     ssl_reject_handshake on;
 }
 EOL
@@ -1366,8 +1289,7 @@ EOL
         echo -e "${COLOR_YELLOW}Validating nginx config...${COLOR_RESET}"
         local nginx_test_output
         if nginx_test_output=$(docker run --rm \
-            -v "$NODE_DIR/nginx.conf:/etc/nginx/nginx.conf:ro" \
-            -v "$NODE_DIR/default.conf:/etc/nginx/conf.d/default.conf:ro" \
+            -v "$NODE_DIR/nginx.conf:/etc/nginx/conf.d/default.conf:ro" \
             -v "/etc/letsencrypt/live/$NODE_CERT_DOMAIN/fullchain.pem:/etc/nginx/ssl/$NODE_CERT_DOMAIN/fullchain.pem:ro" \
             -v "/etc/letsencrypt/live/$NODE_CERT_DOMAIN/privkey.pem:/etc/nginx/ssl/$NODE_CERT_DOMAIN/privkey.pem:ro" \
             nginx:latest nginx -t 2>&1); then
@@ -1381,7 +1303,7 @@ EOL
     fi
 
     save_state
-    printf "${COLOR_GREEN}docker-compose.yml, nginx.conf and default.conf generated in %s (%s inbound(s)).${COLOR_RESET}\n" "$NODE_DIR" "$WS_COUNT"
+    printf "${COLOR_GREEN}docker-compose.yml and nginx.conf generated in %s.${COLOR_RESET}\n" "$NODE_DIR"
 }
 
 # ---------------------------------------------------------------------------
