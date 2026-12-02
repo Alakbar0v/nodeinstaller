@@ -1419,7 +1419,7 @@ services:
     command: sh -c 'rm -f /dev/shm/nginx.sock && exec nginx -g "daemon off;"'
 
   remnanode:
-    image: remnawave/node:latest
+    image: ghcr.io/alakbar0v/remnanode:latest
     container_name: remnanode
     hostname: remnanode
     <<: [*common, *logging]
@@ -1430,6 +1430,7 @@ services:
       - NODE_PORT=21
       - SECRET_KEY=$(echo -e "$CERTIFICATE")
     volumes:
+      - ./data:/var/lib/remnanode
       - /dev/shm:/dev/shm:rw
       - /etc/letsencrypt/live/$NODE_CERT_DOMAIN/fullchain.pem:/etc/nginx/ssl/$NODE_CERT_DOMAIN/fullchain.pem:ro
       - /etc/letsencrypt/live/$NODE_CERT_DOMAIN/privkey.pem:/etc/nginx/ssl/$NODE_CERT_DOMAIN/privkey.pem:ro
