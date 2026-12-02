@@ -664,123 +664,316 @@ EOL
     fi
     systemctl enable --now irqbalance >/dev/null 2>&1 || true
 
-    # RPS/RFS/XPS: most VPS NICs (virtio) expose a single RX queue, so
-    # without this all inbound packet processing (softirq) pins to CPU0 — a
-    # PPS ceiling that exists before any sysctl tuning above even matters.
-    NODE_NIC="$(ip -o -4 route show default 2>/dev/null | awk '{print $5; exit}')"
-    if [[ -n "$NODE_NIC" ]]; then
-        # Always rewritten (not guarded by -f) so fixes reach already
-        # configured servers on re-run.
-        if true; then
-            cat > /usr/local/sbin/remnanode-rps-setup <<'RPSEOF'
-#!/bin/bash
-set -e
-NIC="${1:-$(ip -o -4 route show default 2>/dev/null | awk '{print $5; exit}')}"
-[ -z "$NIC" ] && exit 0
-ncpu="$(nproc)"
-mask="$(awk -v n="$ncpu" 'BEGIN{
-    s=""; while(n>0){ b=(n>=32?32:n); n-=32;
-        v=(b>=32?4294967295:(2^b)-1);
-        s=(s==""?sprintf("%x",v):sprintf("%x,%s",v,s)); } print (s==""?"0":s) }')"
-# Hardware multiqueue: if the NIC/hypervisor allows more channels than are
-# currently enabled, raise them to min(ncpu, hardware max). Only ever
-# raises, never lowers. No-op (single queue / unsupported) on most VPS.
-if command -v ethtool >/dev/null 2>&1; then
-    hwmax="$(ethtool -l "$NIC" 2>/dev/null | awk '/Pre-set maximums/{m=1;next} /Current hardware/{m=0} m && /^Combined:/{print $2; exit}')"
-    hwcur="$(ethtool -l "$NIC" 2>/dev/null | awk '/Current hardware/{c=1;next} c && /^Combined:/{print $2; exit}')"
-    if [[ "$hwmax" =~ ^[0-9]+$ && "$hwcur" =~ ^[0-9]+$ ]]; then
-        want=$(( ncpu < hwmax ? ncpu : hwmax ))
-        if [ "$want" -gt "$hwcur" ]; then
-            ethtool -L "$NIC" combined "$want" 2>/dev/null \
-                && echo "remnanode-rps: NIC $NIC channels $hwcur -> $want" \
-                || echo "remnanode-rps: WARNING ethtool -L combined $want failed on $NIC" >&2
-        fi
+    # RPS/RFS/XPS used to live in a separate remnanode-rps.service that only
+    # touched the IPv4 default-route NIC. It is now part of
+    # remnanode-nic-tune (every NIC, in the right order relative to channel
+    # changes and fq) — remove the old unit so the two never fight over the
+    # same queue masks.
+    if [[ -f /etc/systemd/system/remnanode-rps.service ]]; then
+        systemctl disable --now remnanode-rps.service >/dev/null 2>&1 || true
+        rm -f /etc/systemd/system/remnanode-rps.service
     fi
-fi
-entries=65536
-# rps_flow_cnt per RX queue = entries / number of RX queues, so the sum
-# never exceeds the global rps_sock_flow_entries (1 queue -> full 65536).
-# Counted after the channel change above, since that creates new queues.
-nrx="$(ls -d /sys/class/net/"$NIC"/queues/rx-* 2>/dev/null | wc -l)"
-[ "$nrx" -lt 1 ] && nrx=1
-flow_cnt=$(( entries / nrx ))
-echo "$entries" > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || true
+    rm -f /usr/local/sbin/remnanode-rps-setup
+
+    # Per-NIC tuning, applied to EVERY physical NIC plus any interface that
+    # carries a v4/v6 default route, in this order for each one:
+    #   1. channels  — raise hardware queues to min(CPUs, hw max) (ethtool -L)
+    #   2. ring      — RX/TX ring buffers to min(4096, hw max) (ethtool -G)
+    #   3. offloads  — GRO/GSO/TSO on, LRO off
+    #   4. RPS/RFS   — spread RX packet processing over all CPUs when there
+    #                  are fewer RX queues than CPUs (typical virtio VPS: 1)
+    #   5. XPS       — CPU -> TX queue mapping on multiqueue NICs
+    #   6. fq        — qdisc for BBR pacing
+    # Channels go first because they change the queue counts that RPS, XPS
+    # and fq are sized by; fq goes last.
+    #
+    # fq needs an explicit `tc` call: net.core.default_qdisc (sysctl above) is
+    # only consulted when an interface comes up, so a NIC that is already up
+    # keeps its current qdisc (usually fq_codel from systemd) and BBR runs
+    # without fq pacing underneath it. Multiqueue NICs get an mq root with one
+    # fq per TX queue instead of a single fq with one shared lock. The unit
+    # re-applies it on every boot, so a reboot does not bring fq_codel back.
+    #
+    # ethtool -G does NOT clamp: a value above the driver's pre-set maximum
+    # is rejected with EINVAL and nothing changes, so the setup script reads
+    # the maximum and requests min(4096, max).
+    #
+    # Interfaces are re-detected on every boot instead of baking a name into
+    # the unit (host migration / driver swap), and the script + unit are
+    # always rewritten so fixes reach already configured servers on re-run.
+    cat > /usr/local/sbin/remnanode-nic-tune-setup <<'NICEOF'
+#!/bin/bash
+# Usage: remnanode-nic-tune-setup [IFACE...]   (no args = all detected NICs)
+# Best-effort: never fails the unit; problems are logged as "WARNING".
+
+# Physical/virtio NICs have a /sys/class/net/<if>/device link; veth, bridges,
+# docker0, tun/wg do not. Interfaces that carry a v4/v6 default route are
+# added too so an uplink on a virtual device is not skipped.
+list_nics() {
+    local p
+    for p in /sys/class/net/*; do
+        [ -e "$p/device" ] && echo "${p##*/}"
+    done
+    { ip -o -4 route show default; ip -o -6 route show default; } 2>/dev/null |
+        awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); break}}'
+}
+
+# ethtool_val <-g|-l> <nic> <Pre-set|Current> <RX|TX|Combined>: a number from
+# `ethtool -g` (rings) / `ethtool -l` (channels); 0 when n/a or unsupported.
+ethtool_val() {
+    ethtool "$1" "$2" 2>/dev/null | awk -v sec="$3" -v key="$4:" '
+        /^Pre-set maximums/ { s = (sec == "Pre-set") }
+        /^Current hardware/ { s = (sec == "Current") }
+        s && $1 == key { print $2 + 0; exit }'
+}
+
+nqueues() { # nqueues <nic> <rx|tx>
+    ls -d /sys/class/net/"$1"/queues/"$2"-* 2>/dev/null | wc -l
+}
+
+# cpumask <ncpu> <nqueues> <queue>: hex cpumask in sysfs format (32-bit words,
+# comma separated) of the CPUs assigned to <queue> when <ncpu> CPUs are spread
+# round-robin over <nqueues> queues. `cpumask N 1 0` = all N CPUs.
+# Built from 16-bit halves: old mawk (1.3.3) clamps printf %x arguments to
+# 0x7fffffff, which would corrupt a full 32-CPU word.
+cpumask() {
+    awk -v n="$1" -v m="$2" -v q="$3" 'BEGIN {
+        words = int((n + 31) / 32); if (words < 1) words = 1; s = ""
+        for (w = words - 1; w >= 0; w--) {
+            hi = 0; lo = 0
+            for (b = 0; b < 32; b++) {
+                c = w * 32 + b
+                if (c >= n) continue
+                if ((m <= n && c % m == q) || (m > n && q % n == c)) {
+                    if (b < 16) lo += 2 ^ b; else hi += 2 ^ (b - 16)
+                }
+            }
+            s = s (s == "" ? "" : ",") sprintf("%04x%04x", hi, lo)
+        }
+        print s }'
+}
+
 # Normalise a cpumask for comparison: drop commas and leading zeros.
 norm() { local v="${1//,/}"; v="${v,,}"; v="${v#"${v%%[!0]*}"}"; echo "${v:-0}"; }
-bad=0
-for q in /sys/class/net/"$NIC"/queues/rx-*; do
-    [ -e "$q/rps_cpus" ] || continue
-    echo "$mask" > "$q/rps_cpus" 2>/dev/null || true
-    [ -e "$q/rps_flow_cnt" ] && { echo "$flow_cnt" > "$q/rps_flow_cnt" 2>/dev/null || true; }
-    if [ "$(norm "$(cat "$q/rps_cpus" 2>/dev/null)")" != "$(norm "$mask")" ]; then
-        echo "remnanode-rps: WARNING rps_cpus not applied on $q (wanted $mask, got $(cat "$q/rps_cpus" 2>/dev/null))" >&2
-        bad=1
-    fi
-done
-for q in /sys/class/net/"$NIC"/queues/tx-*; do
-    [ -e "$q/xps_cpus" ] && { echo "$mask" > "$q/xps_cpus" 2>/dev/null || true; }
-done
-[ "$bad" -eq 0 ] && echo "remnanode-rps: OK $NIC rx_queues=$nrx cpus=$ncpu mask=$mask flow_cnt=$flow_cnt"
-exit 0
-RPSEOF
-            chmod +x /usr/local/sbin/remnanode-rps-setup
-        fi
-        if true; then
-            cat > /etc/systemd/system/remnanode-rps.service <<'EOF'
-[Unit]
-Description=Remnanode RPS/RFS/XPS tuning
-After=network-online.target
-Wants=network-online.target
 
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/usr/local/sbin/remnanode-rps-setup
-
-[Install]
-WantedBy=multi-user.target
-EOF
-        fi
-        systemctl daemon-reload
-        systemctl enable remnanode-rps.service >/dev/null 2>&1 || true
-        # restart (not just --now): a oneshot with RemainAfterExit stays
-        # "active" and would not re-run the updated setup script on re-run.
-        systemctl restart remnanode-rps.service >/dev/null 2>&1 || true
-        if journalctl -u remnanode-rps.service --since "-30 sec" --no-pager 2>/dev/null | grep -q 'remnanode-rps: WARNING'; then
-            echo -e "${COLOR_YELLOW}RPS/RFS/XPS on $NODE_NIC: some settings were NOT applied — see 'journalctl -u remnanode-rps'.${COLOR_RESET}"
+# Hardware multiqueue: if the NIC/hypervisor allows more channels than are
+# enabled, raise them to min(CPUs, hw max). Only raises, never lowers.
+# No-op on single-queue / unsupported NICs (most VPS).
+tune_channels() {
+    local nic="$1" max cur want
+    command -v ethtool >/dev/null 2>&1 || return 0
+    max="$(ethtool_val -l "$nic" Pre-set Combined)"; max="${max:-0}"
+    cur="$(ethtool_val -l "$nic" Current Combined)"; cur="${cur:-0}"
+    want=$(( NCPU < max ? NCPU : max ))
+    if [ "$want" -gt "$cur" ]; then
+        if ethtool -L "$nic" combined "$want" 2>/dev/null; then
+            echo "remnanode-nic-tune: channels $nic $cur -> $want"
         else
-            echo -e "${COLOR_GREEN}RPS/RFS/XPS enabled on $NODE_NIC ($(nproc) CPUs).${COLOR_RESET}"
+            echo "remnanode-nic-tune: WARNING ethtool -L combined $want failed on $nic" >&2
         fi
+    fi
+}
+
+tune_ring() {
+    local nic="$1" args=() v max cur want
+    command -v ethtool >/dev/null 2>&1 || return 0
+    for v in RX TX; do
+        max="$(ethtool_val -g "$nic" Pre-set "$v")"; max="${max:-0}"
+        cur="$(ethtool_val -g "$nic" Current "$v")"; cur="${cur:-0}"
+        want=$(( max < 4096 ? max : 4096 ))
+        if [ "$want" -gt "$cur" ]; then
+            args+=("${v,,}" "$want")
+            echo "remnanode-nic-tune: ring $nic $v $cur -> $want (hw max $max)"
+        fi
+    done
+    if [ "${#args[@]}" -gt 0 ]; then
+        ethtool -G "$nic" "${args[@]}" 2>/dev/null \
+            || echo "remnanode-nic-tune: WARNING ethtool -G ${args[*]} failed on $nic" >&2
+    fi
+}
+
+# RPS/RFS. With fewer RX queues than CPUs (a virtio VPS usually has one),
+# every received packet is processed on the CPU that took the interrupt —
+# CPU0 saturates on softirq while the rest idle. RPS hashes each flow to one
+# of all CPUs; RFS (rps_flow_cnt) prefers the CPU where the reading process
+# (xray) runs. When hardware RSS already gives every CPU its own RX queue,
+# RPS only adds a cross-CPU hop, so it is switched off (and masks left by
+# older runs are cleared).
+tune_rps() {
+    local nic="$1" nrx mask flow_cnt q bad=0
+    nrx="$(nqueues "$nic" rx)"
+    [ "$nrx" -lt 1 ] && return 0
+    [ -e "/sys/class/net/$nic/queues/rx-0/rps_cpus" ] || return 0
+    if [ "$NCPU" -gt 1 ] && [ "$nrx" -lt "$NCPU" ]; then
+        mask="$(cpumask "$NCPU" 1 0)"
+        # Split the global flow table between this NIC's RX queues.
+        flow_cnt=$(( RPS_ENTRIES / nrx ))
+        RPS_USED=1
     else
-        error "Could not detect the default network interface — RPS/RFS/XPS and NIC tuning skipped."
+        mask=0
+        flow_cnt=0
+    fi
+    for q in /sys/class/net/"$nic"/queues/rx-*; do
+        [ -e "$q/rps_cpus" ] || continue
+        echo "$mask" > "$q/rps_cpus" 2>/dev/null || true
+        [ -e "$q/rps_flow_cnt" ] && { echo "$flow_cnt" > "$q/rps_flow_cnt" 2>/dev/null || true; }
+        if [ "$(norm "$(cat "$q/rps_cpus" 2>/dev/null)")" != "$(norm "$mask")" ]; then
+            echo "remnanode-nic-tune: WARNING rps_cpus not applied on $nic/${q##*/} (wanted $mask, got $(cat "$q/rps_cpus" 2>/dev/null))" >&2
+            bad=1
+        fi
+    done
+    [ "$bad" -eq 0 ] || return 0
+    if [ "$mask" = 0 ]; then
+        echo "remnanode-nic-tune: RPS $nic off (rx_queues=$nrx, cpus=$NCPU: not needed)"
+    else
+        echo "remnanode-nic-tune: RPS $nic on (rx_queues=$nrx, cpus=$NCPU, mask=$mask, flow_cnt=$flow_cnt)"
+    fi
+}
+
+# XPS: which TX queue each CPU sends on. Only meaningful with more than one
+# TX queue. Drivers such as virtio-net, ena and mlx5 already give each CPU
+# its own queue — that mapping is kept. A round-robin CPU -> queue mapping is
+# written only when there is none, or when every queue holds the all-CPU
+# mask that older versions of this script wrote (which made every CPU share
+# every queue and threw away the driver's locality).
+tune_xps() {
+    local nic="$1" ntx i q full cur mask all_zero=1 all_full=1 bad=0
+    ntx="$(nqueues "$nic" tx)"
+    [ "$ntx" -le 1 ] && return 0
+    [ -e "/sys/class/net/$nic/queues/tx-0/xps_cpus" ] || return 0
+    full="$(norm "$(cpumask "$NCPU" 1 0)")"
+    for (( i = 0; i < ntx; i++ )); do
+        cur="$(norm "$(cat "/sys/class/net/$nic/queues/tx-$i/xps_cpus" 2>/dev/null)")"
+        [ "$cur" = 0 ] || all_zero=0
+        [ "$cur" = "$full" ] || all_full=0
+    done
+    if [ "$all_zero" -eq 0 ] && [ "$all_full" -eq 0 ]; then
+        echo "remnanode-nic-tune: XPS $nic kept existing per-queue mapping (tx_queues=$ntx)"
+        return 0
+    fi
+    # Numeric order (tx-0, tx-1, ... tx-10), not the shell's lexical glob order.
+    for (( i = 0; i < ntx; i++ )); do
+        q="/sys/class/net/$nic/queues/tx-$i"
+        mask="$(cpumask "$NCPU" "$ntx" "$i")"
+        echo "$mask" > "$q/xps_cpus" 2>/dev/null || true
+        if [ "$(norm "$(cat "$q/xps_cpus" 2>/dev/null)")" != "$(norm "$mask")" ]; then
+            echo "remnanode-nic-tune: WARNING xps_cpus not applied on $nic/tx-$i (wanted $mask)" >&2
+            bad=1
+        fi
+    done
+    [ "$bad" -eq 0 ] && echo "remnanode-nic-tune: XPS $nic round-robin over $ntx TX queues ($NCPU CPUs)"
+}
+
+# qdisc_check <nic> <tx queues>: true when fq is in place — fq at the root of
+# a single-queue NIC, or an mq root with an fq child for every TX queue.
+# ingress/clsact (tc filters, anti-DDoS agents) are not egress qdiscs and
+# are ignored.
+qdisc_check() {
+    tc qdisc show dev "$1" 2>/dev/null | awk -v ntx="$2" '
+        $1 != "qdisc" || $2 == "ingress" || $2 == "clsact" { next }
+        {
+            pos = ""
+            for (i = 3; i <= NF; i++) if ($i == "root" || $i == "parent") { pos = $i; break }
+        }
+        pos == "root"                  { root = $2; next }
+        pos == "parent" && $2 == "fq"  { fq++; next }
+        pos == "parent"                { other++ }
+        END {
+            if (root == "fq" && ntx <= 1) exit 0
+            if (root == "mq" && fq >= ntx && !other) exit 0
+            exit 1
+        }'
+}
+
+qdisc_summary() {
+    tc qdisc show dev "$1" 2>/dev/null | awk '
+        $1 == "qdisc" && $2 != "ingress" && $2 != "clsact" && !seen[$2]++ { printf "%s%s", (n++ ? "+" : ""), $2 }
+        END { print "" }'
+}
+
+apply_fq() {
+    local nic="$1" ntx i state
+    if ! command -v tc >/dev/null 2>&1; then
+        echo "remnanode-nic-tune: WARNING tc not found, fq not applied on $nic" >&2
+        return 0
+    fi
+    ntx="$(nqueues "$nic" tx)"
+    [ "$ntx" -lt 1 ] && ntx=1
+
+    if [ "$ntx" -gt 1 ] && ! qdisc_check "$nic" "$ntx"; then
+        # Multiqueue: a fresh mq root (handle 1:) builds one child per TX
+        # queue from net.core.default_qdisc (fq). `tc qdisc del root` cannot
+        # be used to fall back to the kernel default instead: the
+        # auto-attached root has handle 0 and the kernel refuses to delete it
+        # ("Cannot delete qdisc with handle of zero").
+        tc qdisc replace dev "$nic" root handle 1: mq 2>/dev/null || true
+        # If mq 1: already existed (earlier run, or channels raised since),
+        # replace is a no-op for it and its children stay as they were —
+        # swap them explicitly. Class minor ids are hex: 10th queue = 1:a.
+        if ! qdisc_check "$nic" "$ntx"; then
+            for i in $(seq 1 "$ntx"); do
+                tc qdisc replace dev "$nic" parent "1:$(printf '%x' "$i")" fq 2>/dev/null || true
+            done
+        fi
+    fi
+    if ! qdisc_check "$nic" "$ntx"; then
+        # Single TX queue, or mq could not be set: one fq at the root.
+        tc qdisc replace dev "$nic" root fq 2>/dev/null || true
     fi
 
-    # NIC tuning: bigger ring buffers + offloads. ethtool clamps requests
-    # above the driver's real max (typical for virtio-net), so asking for
-    # 4096 is safe on smaller hardware too — it just won't be the ceiling on
-    # NICs that support more.
-    # Re-detects the interface on every boot (same as remnanode-rps-setup)
-    # instead of baking $NODE_NIC into the unit at install time — otherwise
-    # a later interface-name change (host migration, driver swap) would be
-    # silently ignored, since an already-existing unit file is never
-    # rewritten on a re-run.
-    if [[ -n "$NODE_NIC" ]]; then
-        if [[ ! -f /usr/local/sbin/remnanode-nic-tune-setup ]]; then
-            cat > /usr/local/sbin/remnanode-nic-tune-setup <<'NICEOF'
-#!/bin/bash
-set -e
-NIC="${1:-$(ip -o -4 route show default 2>/dev/null | awk '{print $5; exit}')}"
-[ -z "$NIC" ] && exit 0
-ethtool -G "$NIC" rx 4096 tx 4096 2>/dev/null || true
-ethtool -K "$NIC" gro on gso on tso on 2>/dev/null || true
-ethtool -K "$NIC" lro off 2>/dev/null || true
+    state="$(qdisc_summary "$nic")"
+    if qdisc_check "$nic" "$ntx"; then
+        echo "remnanode-nic-tune: OK $nic qdisc=$state tx_queues=$ntx"
+    elif [ "$state" = "fq" ]; then
+        echo "remnanode-nic-tune: OK $nic qdisc=fq (single root, mq could not be set for $ntx TX queues)"
+    else
+        echo "remnanode-nic-tune: WARNING fq not active on $nic (qdisc: ${state:-none})" >&2
+    fi
+}
+
+if [ "$#" -gt 0 ]; then
+    nics="$*"
+else
+    nics="$(list_nics | sort -u | grep -vx lo)"
+fi
+[ -z "$nics" ] && exit 0
+
+NCPU="$(nproc 2>/dev/null || echo 1)"
+RPS_ENTRIES=65536
+RPS_USED=0
+
+# Make sure interfaces created later (and new mq children below) get fq too.
+sysctl -qw net.core.default_qdisc=fq 2>/dev/null || true
+
+for nic in $nics; do
+    [ -d "/sys/class/net/$nic" ] || continue
+    # First: changing channels changes the queue counts everything below uses.
+    tune_channels "$nic"
+    tune_ring "$nic"
+    if command -v ethtool >/dev/null 2>&1; then
+        ethtool -K "$nic" gro on gso on tso on 2>/dev/null || true
+        ethtool -K "$nic" lro off 2>/dev/null || true
+    fi
+    tune_rps "$nic"
+    tune_xps "$nic"
+    # Last: channel/ring changes can re-create TX queues and their qdiscs.
+    apply_fq "$nic"
+done
+
+# Global RFS socket flow table: needed only while some NIC uses RPS; at 0
+# the kernel skips recording flows on every recvmsg().
+if [ "$RPS_USED" -eq 1 ]; then
+    echo "$RPS_ENTRIES" > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || true
+else
+    echo 0 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || true
+fi
+exit 0
 NICEOF
-            chmod +x /usr/local/sbin/remnanode-nic-tune-setup
-        fi
-        if [[ ! -f /etc/systemd/system/remnanode-nic-tune.service ]]; then
-            cat > /etc/systemd/system/remnanode-nic-tune.service <<'EOF'
+    chmod +x /usr/local/sbin/remnanode-nic-tune-setup
+
+    cat > /etc/systemd/system/remnanode-nic-tune.service <<'EOF'
 [Unit]
-Description=Remnanode NIC tuning
+Description=Remnanode NIC tuning (channels, ring, offloads, RPS/RFS/XPS, fq qdisc)
 After=network-online.target
 Wants=network-online.target
 
@@ -792,11 +985,20 @@ ExecStart=/usr/local/sbin/remnanode-nic-tune-setup
 [Install]
 WantedBy=multi-user.target
 EOF
-        fi
-        systemctl daemon-reload
-        systemctl enable --now remnanode-nic-tune.service >/dev/null 2>&1 || true
-        echo -e "${COLOR_GREEN}NIC tuning applied on $NODE_NIC (ring 4096, GRO/GSO/TSO on, LRO off).${COLOR_RESET}"
+    systemctl daemon-reload
+    systemctl enable remnanode-nic-tune.service >/dev/null 2>&1 || true
+    # restart (not just --now): a oneshot with RemainAfterExit stays "active"
+    # and would not re-run the updated setup script on re-run.
+    systemctl restart remnanode-nic-tune.service >/dev/null 2>&1 || true
+    NIC_TUNE_LOG="$(journalctl -u remnanode-nic-tune.service --since "-30 sec" --no-pager -o cat 2>/dev/null | grep '^remnanode-nic-tune:' || true)"
+    if [[ -z "$NIC_TUNE_LOG" ]]; then
+        echo -e "${COLOR_YELLOW}NIC tuning: no network interfaces detected — channels/ring/RPS/XPS/fq not applied.${COLOR_RESET}"
+    elif grep -q 'WARNING' <<<"$NIC_TUNE_LOG"; then
+        echo -e "${COLOR_YELLOW}NIC tuning: some settings were NOT applied — see 'journalctl -u remnanode-nic-tune':${COLOR_RESET}"
+    else
+        echo -e "${COLOR_GREEN}NIC tuning applied to every NIC (channels, ring buffers, GRO/GSO/TSO, RPS/RFS/XPS, fq):${COLOR_RESET}"
     fi
+    [[ -n "$NIC_TUNE_LOG" ]] && echo "$NIC_TUNE_LOG" | sed 's/^/  /'
 
     # THP off. /sys/kernel/mm/transparent_hugepage/enabled is sysfs, not a
     # sysctl — sysctl.d only covers /proc/sys, so it resets to the kernel
@@ -1567,7 +1769,7 @@ step_uninstall_node() {
     sysctl --system >/dev/null 2>&1 || true
     systemctl restart systemd-journald >/dev/null 2>&1 || true
 
-    echo -e "${COLOR_YELLOW}Note: kernel state already applied this boot (BBR, RPS masks, THP=never,${COLOR_RESET}"
+    echo -e "${COLOR_YELLOW}Note: kernel state already applied this boot (BBR, fq qdisc, RPS masks, THP=never,${COLOR_RESET}"
     echo -e "${COLOR_YELLOW}CPU governor, ring buffers) is not reverted live — removing the sysctl.d/${COLOR_RESET}"
     echo -e "${COLOR_YELLOW}systemd files only stops them from reapplying after the next reboot.${COLOR_RESET}"
     echo -e "${COLOR_YELLOW}Docker's fd/proc limit override was removed but docker.service was not${COLOR_RESET}"
